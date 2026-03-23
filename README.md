@@ -1,12 +1,12 @@
 # Nyquist
 
-Rescale musical tempo by adjusting note durations and merging/splitting measures.
+Rescale the musical tempo of scores by adjusting note durations and merging/splitting measures.
 
 Named after the [Nyquist theorem](https://en.wikipedia.org/wiki/Nyquist%E2%80%93Shannon_sampling_theorem) — because halving the tempo is like halving the sampling rate.
 
 ## What it does
 
-Some transcriptions are notated at double the "real" tempo (e.g. 160 BPM instead of 80 BPM), making the sheet music harder to read. Nyquist fixes this by:
+Some score transcriptions are notated at double the "real" tempo (e.g. 160 BPM instead of 80 BPM), making the notation harder to read. Nyquist fixes this by:
 
 1. **Halving all note durations** — quarter notes become eighths, eighth-note triplets become sixteenth-note triplets, etc.
 2. **Merging every two measures into one** — so the content that was spread across two fast bars now fits in one bar at the correct tempo.
