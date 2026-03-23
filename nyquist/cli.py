@@ -1,0 +1,90 @@
+"""Command-line interface for nyquist."""
+
+import argparse
+import os
+import sys
+
+from nyquist import gp7
+
+# Map of supported file extensions to their handler modules.
+# Each handler must expose: rescale(input_path, output_path, factor)
+FORMAT_HANDLERS = {
+    ".gp": gp7,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="nyquist",
+        description=(
+            "Rescale musical tempo by adjusting note durations and "
+            "merging/splitting measures. Named after the Nyquist theorem "
+            "because halving the tempo is like halving the sampling rate."
+        ),
+    )
+
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--halve",
+        action="store_const",
+        const=0.5,
+        dest="factor",
+        help="Halve the tempo (e.g. 160 → 80 BPM). Merges every two measures into one.",
+    )
+    mode.add_argument(
+        "--double",
+        action="store_const",
+        const=2.0,
+        dest="factor",
+        help="Double the tempo (e.g. 80 → 160 BPM). Splits each measure into two.",
+    )
+
+    parser.add_argument(
+        "input",
+        help="Input file or directory. If a directory, all supported files are processed.",
+    )
+    parser.add_argument(
+        "output_dir",
+        help="Output directory. Files are written here with their original filenames.",
+    )
+
+    args = parser.parse_args()
+
+    # Collect input files
+    if os.path.isfile(args.input):
+        files = [(os.path.dirname(args.input), os.path.basename(args.input))]
+    elif os.path.isdir(args.input):
+        supported = set(FORMAT_HANDLERS.keys())
+        files = [
+            (args.input, f)
+            for f in os.listdir(args.input)
+            if os.path.splitext(f)[1].lower() in supported
+        ]
+    else:
+        print(f"Error: '{args.input}' is not a file or directory", file=sys.stderr)
+        sys.exit(1)
+
+    if not files:
+        print("No supported files found.", file=sys.stderr)
+        sys.exit(1)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    for input_dir, filename in files:
+        ext = os.path.splitext(filename)[1].lower()
+        handler = FORMAT_HANDLERS.get(ext)
+        if handler is None:
+            print(f"Skipping unsupported format: {filename}", file=sys.stderr)
+            continue
+
+        input_path = os.path.join(input_dir, filename)
+        output_path = os.path.join(args.output_dir, filename)
+
+        if os.path.abspath(input_path) == os.path.abspath(output_path):
+            print(
+                f"Error: input and output resolve to the same path: {input_path}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        handler.rescale(input_path, output_path, args.factor)
