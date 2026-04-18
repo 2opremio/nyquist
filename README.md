@@ -12,7 +12,7 @@ Some score transcriptions are notated at double the "real" tempo (e.g. 160 BPM i
 2. **Merging every two measures into one** — so the content that was spread across two fast bars now fits in one bar at the correct tempo.
 3. **Halving the tempo marking** — 160 BPM → 80 BPM.
 
-The reverse (doubling) is planned but not yet implemented.
+The inverse (`--double`) is also supported: note durations are lengthened (eighth → quarter), each measure is split into two, and the tempo is doubled.
 
 ## Supported formats
 
@@ -39,7 +39,7 @@ python -m nyquist --halve song.gp output/
 # Halve tempo: process all .gp files in a directory
 python -m nyquist --halve ./input_dir/ ./output_dir/
 
-# Double tempo (not yet implemented)
+# Double tempo
 python -m nyquist --double song.gp output/
 ```
 
