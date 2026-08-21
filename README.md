@@ -6,30 +6,13 @@ Named after the [Nyquist theorem](https://en.wikipedia.org/wiki/Nyquist%E2%80%93
 
 ## What it does
 
-Some score transcriptions are notated at double the "real" tempo (e.g. 160 BPM instead of 80 BPM), making the notation harder to read. Nyquist fixes this by:
+Some score transcriptions are notated at double the "real" tempo (e.g. 160 BPM instead of 80 BPM), or in the wrong meter (6/8 for music that is really 4/4), making the notation harder to read. Nyquist fixes this by:
 
-1. **Halving all note durations** — quarter notes become eighths, eighth-note triplets become sixteenth-note triplets, etc.
-2. **Merging every two measures into one** — so the content that was spread across two fast bars now fits in one bar at the correct tempo.
-3. **Halving the tempo marking** — 160 BPM → 80 BPM.
+1. **Scaling all note durations** — quarter notes become eighths, or eighths become triplets, as the target meter requires.
+2. **Merging every N measures into one** — so the content that was spread across N bars now fits in one bar at the correct tempo.
+3. **Scaling the tempo marking** — 160 BPM → 80 BPM.
 
 The reverse (doubling) is planned but not yet implemented.
-
-## Regrouping into a different meter
-
-Halving is one case of reading N measures as one measure of a different time
-signature. A 6/8 score that is really in 4/4 is two 6/8 bars per 4/4 bar, with
-each original eighth becoming a triplet.
-
-Everything follows from `scale = target_meter / (N * source_meter)`:
-
-1. **Scaling note durations** — a power-of-two scale shifts note values; anything else adds a tuplet (2 × 6/8 into 4/4 is 2/3, so a 3:2 triplet). Existing tuplets are composed, not replaced.
-2. **Merging every N measures into one** — a trailing group shorter than N gets a shorter signature, so a leftover 6/8 bar becomes 2/4.
-3. **Scaling the tempo marking** — 140 BPM at 2/3 → 93 BPM.
-
-Halving is this with the meter unchanged and N=2, giving `scale = 1/2`.
-
-Scores mixing time signatures are refused. Guitar Pro stores tempo as an
-integer, so scales that don't divide evenly drift slightly (93, not 93.33).
 
 ## Supported formats
 
