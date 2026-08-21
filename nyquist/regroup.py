@@ -12,11 +12,14 @@ target_meter whole notes, so every duration scales by
 
 Halving a score (nyquist's original operation) is the case where the meter is
 unchanged and N is 2, giving scale = 1/2. Reading 6/8 as 4/4 is 2 bars of 6/8
-into one 4/4 bar: 2 * 6/8 = 3/2 whole notes into 1, so scale = 2/3, which is
-exactly a 3:2 triplet.
+into one 4/4 bar: 2 * 6/8 = 3/2 whole notes into 1, so scale = 2/3.
 
 Tempo scales by the same number, because the notation shrank while the music
 did not: a quarter-note BPM marking of 140 at scale 2/3 becomes 93.
+
+How each duration is then written is decided per note by notate(), not once for
+the whole score, because the same scale needs a tuplet for some values and not
+for others.
 """
 
 from fractions import Fraction
@@ -24,10 +27,6 @@ from fractions import Fraction
 # Largest tuplet numerator or denominator we are willing to emit. Beyond this
 # the notation stops being readable, which defeats the point of regrouping.
 MAX_TUPLET = 13
-
-# How far we will shift note values when looking for a representation. Four
-# steps covers Whole through 128th, which is the full range GP supports.
-_MAX_SHIFT = 4
 
 
 def parse_meter(text):
@@ -64,73 +63,67 @@ def scale_for(source_meter, target_meter, merge):
     return target_meter / (merge * source_meter)
 
 
-def decompose_scale(scale):
-    """Express a duration scale as (note-value shift, tuplet numerator, denominator).
+def notate(duration, max_value_index=7, max_dots=3):
+    """Find the simplest notation for a duration, as (value_index, dots, tuplet).
 
-    A note of value V shifted by `steps` and placed under an n:m tuplet lasts
-    V * 2**-steps * m/n. Positive steps mean shorter values (Quarter to Eighth).
-    A tuplet of 1:1 means none is needed.
+    value_index is 0 for a whole note, 1 for a half, and so on, so the base
+    duration is 1/2**value_index. tuplet is None when none is needed.
 
-    Among the valid representations we prefer, in order: no tuplet at all; a
-    tuplet whose denominator is a power of two, since 3:2 is standard notation
-    and 3:1 is not; the smallest shift; and the smallest numerator. That makes
-    scale=1/2 come out as plain shorter values and scale=2/3 as a 3:2 triplet.
+    A tuplet is only used when no plain dotted value hits the duration exactly.
+    This matters because a scale that looks like it demands triplets often does
+    not for every value: reading 6/8 as 4/4 scales by 2/3, so a plain eighth
+    becomes a triplet eighth, but a dotted quarter is three eighths and lands
+    exactly on a plain quarter. Tupleting both would leave a good part of the
+    score notated as triplets that cancel their own dots.
     """
-    scale = Fraction(scale)
-    if scale <= 0:
-        raise ValueError(f"scale must be positive, got {scale}")
+    duration = Fraction(duration)
+    if duration <= 0:
+        raise ValueError(f"duration must be positive, got {duration}")
+
+    dot_factors = [
+        (dots, Fraction(2 ** (dots + 1) - 1, 2 ** dots)) for dots in range(max_dots + 1)
+    ]
+
+    # Exact plain notation, preferring the longest value and fewest dots.
+    for dots, dot_factor in dot_factors:
+        for index in range(max_value_index + 1):
+            if Fraction(1, 2 ** index) * dot_factor == duration:
+                return index, dots, None
 
     best = None
-    for steps in range(-_MAX_SHIFT, _MAX_SHIFT + 1):
-        # The tuplet has to supply whatever the shift did not.
-        remainder = scale * Fraction(2) ** steps
-        num, den = remainder.denominator, remainder.numerator
-        if num > MAX_TUPLET or den > MAX_TUPLET:
-            continue
-        plain = num == 1 and den == 1
-        conventional = den >= 2 and (den & (den - 1)) == 0
-        cost = (0 if plain else 1, 0 if plain or conventional else 1, abs(steps), num)
-        if best is None or cost < best[0]:
-            best = (cost, steps, num, den)
+    for dots, dot_factor in dot_factors:
+        for index in range(max_value_index + 1):
+            base = Fraction(1, 2 ** index) * dot_factor
+            ratio = duration / base          # tuplet must supply den/num = ratio
+            num, den = ratio.denominator, ratio.numerator
+            if num > MAX_TUPLET or den > MAX_TUPLET or num == 1:
+                continue
+            # Conventionally a tuplet fits num notes into the space of the
+            # nearest smaller power of two: 3:2, 5:4, 7:4. Prefer that shape,
+            # then the denominator closest below the numerator.
+            conventional = den < num and (den & (den - 1)) == 0
+            cost = (num, 0 if conventional else 1, num - den, dots, index)
+            if best is None or cost < best[0]:
+                best = (cost, index, dots, (num, den))
 
     if best is None:
         raise ValueError(
-            f"cannot express a duration scale of {scale} with tuplets up to "
-            f"{MAX_TUPLET}:{MAX_TUPLET}"
+            f"cannot notate a duration of {duration} with tuplets up to "
+            f"{MAX_TUPLET}:{MAX_TUPLET} and {max_dots} dots"
         )
-    _, steps, num, den = best
-    return steps, num, den
-
-
-def compose_tuplet(existing_num, existing_den, add_num, add_den):
-    """Combine an existing n:m tuplet with another, reduced to lowest terms.
-
-    Durations multiply, so m/n * m2/n2 is the combined factor. Raises when the
-    result needs numbers too large to notate, which is a genuine limit rather
-    than something to silently approximate.
-    """
-    combined = Fraction(existing_den * add_den, existing_num * add_num)
-    num, den = combined.denominator, combined.numerator
-    if num == 1 and den == 1:
-        return None
-    if num > MAX_TUPLET or den > MAX_TUPLET:
-        raise ValueError(
-            f"combining tuplets {existing_num}:{existing_den} and "
-            f"{add_num}:{add_den} needs {num}:{den}, beyond {MAX_TUPLET}"
-        )
-    return num, den
+    _, index, dots, tuplet = best
+    return index, dots, tuplet
 
 
 def plan(source_meter_text, target_meter_text, merge):
-    """Work out the full regrouping plan from the meters and merge count.
+    """Work out the regrouping from the two meters and the merge count.
 
-    Returns a dict describing the scale, how to notate it, and the meter for a
-    trailing partial group, so callers can report the plan before touching a file.
+    Returns the scale and the target meter, so callers can report the plan
+    before touching a file. How individual durations get written is notate()'s
+    job, since it varies per note.
     """
     source = parse_meter(source_meter_text)
     target = parse_meter(target_meter_text)
-    scale = scale_for(source, target, merge)
-    steps, tuplet_num, tuplet_den = decompose_scale(scale)
     target_unit = int(target_meter_text.split("/")[1])
     return {
         "source_meter": source,
@@ -138,9 +131,7 @@ def plan(source_meter_text, target_meter_text, merge):
         "target_meter_text": format_meter(target, target_unit),
         "target_unit": target_unit,
         "merge": merge,
-        "scale": scale,
-        "shift_steps": steps,
-        "tuplet": None if (tuplet_num, tuplet_den) == (1, 1) else (tuplet_num, tuplet_den),
+        "scale": scale_for(source, target, merge),
     }
 
 

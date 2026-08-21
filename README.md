@@ -8,7 +8,7 @@ Named after the [Nyquist theorem](https://en.wikipedia.org/wiki/Nyquist%E2%80%93
 
 Some score transcriptions are notated at double the "real" tempo (e.g. 160 BPM instead of 80 BPM), or in the wrong meter (6/8 for music that is really 4/4), making the notation harder to read. Nyquist fixes this by:
 
-1. **Scaling all note durations** — quarter notes become eighths, or eighths become triplets, as the target meter requires.
+1. **Scaling all note durations** — quarter notes become eighths, with tuplets where the meters don't divide evenly.
 2. **Merging every N measures into one** — so the content that was spread across N bars now fits in one bar at the correct tempo.
 3. **Scaling the tempo marking** — 160 BPM → 80 BPM.
 
@@ -42,7 +42,7 @@ python -m nyquist --halve ./input_dir/ ./output_dir/
 # Double tempo (not yet implemented)
 python -m nyquist --double song.gp output/
 
-# Regroup: read a 6/8 score as 4/4, two bars at a time (durations become triplets)
+# Regroup: read a 6/8 score as 4/4, two bars at a time
 python -m nyquist --time 4/4 song.gp output/
 
 # Regroup: four bars of 3/4 into one 4/4 bar

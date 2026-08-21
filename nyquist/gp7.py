@@ -38,67 +38,68 @@ from nyquist import regroup as _regroup
 # GP note-value names, ordered from longest to shortest.
 _NOTE_VALUES = ["Whole", "Half", "Quarter", "Eighth", "16th", "32nd", "64th", "128th"]
 
-_HALVE_MAP = {_NOTE_VALUES[i]: _NOTE_VALUES[i + 1] for i in range(len(_NOTE_VALUES) - 1)}
-_DOUBLE_MAP = {v: k for k, v in _HALVE_MAP.items()}
-
 _SELF_CLOSING_TAG = re.compile(r"<(\w+)\s*/>")
 
 
-def _shift_note_values(root, steps):
-    """Shift every Rhythm's NoteValue by `steps` positions.
+def _rhythm_duration(rhythm):
+    """Duration of a Rhythm as a Fraction of a whole note, dots and tuplet included."""
+    value = rhythm.find("NoteValue").text
+    try:
+        duration = Fraction(1, 2 ** _NOTE_VALUES.index(value))
+    except ValueError:
+        raise ValueError(
+            f"Unknown note value '{value}' (rhythm id={rhythm.attrib.get('id')})"
+        ) from None
 
-    Positive steps shorten (Quarter→Eighth), negative lengthen. Zero is a no-op,
-    which is the common case when the scale is carried entirely by a tuplet.
-    """
-    if steps == 0:
-        return
+    dot = rhythm.find("AugmentationDot")
+    if dot is not None:
+        count = int(dot.get("count", "1"))
+        duration *= Fraction(2 ** (count + 1) - 1, 2 ** count)
 
-    value_map = _HALVE_MAP if steps > 0 else _DOUBLE_MAP
-    direction = "Shortened" if steps > 0 else "Lengthened"
+    tuplet = rhythm.find("PrimaryTuplet")
+    if tuplet is not None:
+        duration *= Fraction(int(tuplet.get("den")), int(tuplet.get("num")))
 
-    rhythms = root.find("Rhythms").findall("Rhythm")
-    for rhythm in rhythms:
-        note_value_el = rhythm.find("NoteValue")
-        for _ in range(abs(steps)):
-            old = note_value_el.text
-            new = value_map.get(old)
-            if new is None:
-                raise ValueError(
-                    f"Cannot shift rhythm '{old}' "
-                    f"(rhythm id={rhythm.attrib.get('id')}): "
-                    f"no {'shorter' if steps > 0 else 'longer'} duration available"
-                )
-            note_value_el.text = new
-    print(f"  {direction} {len(rhythms)} rhythm definitions by {abs(steps)} step(s)")
+    return duration
 
 
-def _apply_tuplet(root, num, den):
-    """Put every Rhythm under an additional num:den tuplet.
+def _renotate_rhythms(root, scale):
+    """Rewrite every Rhythm at `scale`, choosing the simplest notation for each.
 
-    Rhythms that already carry a tuplet get the two composed, so regrouping a
-    score that already contains triplets stays correct instead of silently
-    dropping the original grouping.
+    Decided per rhythm rather than once for the score, because one scale can
+    need a tuplet for some values and not others: at 2/3 a plain eighth becomes
+    a triplet eighth, while a dotted quarter lands exactly on a plain quarter.
+    Existing dots and tuplets are folded into the duration first, so a score
+    that already contains tuplets is handled rather than compounded blindly.
     """
     rhythms = root.find("Rhythms").findall("Rhythm")
-    composed = 0
+    plain = tupleted = 0
+
     for rhythm in rhythms:
-        existing = rhythm.find("PrimaryTuplet")
-        if existing is None:
-            el = etree.SubElement(rhythm, "PrimaryTuplet")
-            el.set("num", str(num))
-            el.set("den", str(den))
-            continue
-        combined = _regroup.compose_tuplet(
-            int(existing.get("num")), int(existing.get("den")), num, den
-        )
-        if combined is None:
-            rhythm.remove(existing)
+        index, dots, tuplet = _regroup.notate(_rhythm_duration(rhythm) * scale)
+
+        # Rebuild the optional children so they stay in GP's expected order.
+        for tag in ("AugmentationDot", "PrimaryTuplet"):
+            existing = rhythm.find(tag)
+            if existing is not None:
+                rhythm.remove(existing)
+
+        rhythm.find("NoteValue").text = _NOTE_VALUES[index]
+        if dots:
+            el = etree.SubElement(rhythm, "AugmentationDot")
+            el.set("count", str(dots))
+        if tuplet is None:
+            plain += 1
         else:
-            existing.set("num", str(combined[0]))
-            existing.set("den", str(combined[1]))
-        composed += 1
-    note = f" ({composed} composed with an existing tuplet)" if composed else ""
-    print(f"  Applied {num}:{den} tuplet to {len(rhythms)} rhythm definitions{note}")
+            el = etree.SubElement(rhythm, "PrimaryTuplet")
+            el.set("num", str(tuplet[0]))
+            el.set("den", str(tuplet[1]))
+            tupleted += 1
+
+    print(
+        f"  Renotated {len(rhythms)} rhythm definitions "
+        f"({plain} plain, {tupleted} needing a tuplet)"
+    )
 
 
 def _scale_tempo(root, scale):
@@ -311,20 +312,13 @@ def regroup(input_path, output_path, target_meter=None, merge=2):
         source_meter = _read_source_meter(root)
         plan = _regroup.plan(source_meter, target_meter or source_meter, merge)
 
-        steps = plan["shift_steps"]
-        shift = "unchanged" if steps == 0 else (
-            f"{abs(steps)} step(s) {'shorter' if steps > 0 else 'longer'}"
-        )
-        tuplet = "none" if not plan["tuplet"] else "%d:%d" % plan["tuplet"]
         print(
             f"\nPlan: {merge} x {source_meter} → {plan['target_meter_text']}"
-            f"\n  duration scale {plan['scale']}, note values {shift}, tuplet {tuplet}"
+            f"\n  duration scale {plan['scale']}"
         )
 
         print("\nTransforming...")
-        _shift_note_values(root, steps)
-        if plan["tuplet"]:
-            _apply_tuplet(root, *plan["tuplet"])
+        _renotate_rhythms(root, plan["scale"])
         _scale_tempo(root, plan["scale"])
 
         leftover = _merge_measures(root, merge)
