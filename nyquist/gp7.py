@@ -29,8 +29,11 @@ import os
 import re
 import tempfile
 import zipfile
+from fractions import Fraction
 
 from lxml import etree
+
+from nyquist import regroup as _regroup
 
 # GP note-value names, ordered from longest to shortest.
 _NOTE_VALUES = ["Whole", "Half", "Quarter", "Eighth", "16th", "32nd", "64th", "128th"]
@@ -41,59 +44,153 @@ _DOUBLE_MAP = {v: k for k, v in _HALVE_MAP.items()}
 _SELF_CLOSING_TAG = re.compile(r"<(\w+)\s*/>")
 
 
-def _scale_rhythms(root, factor):
-    """Scale every Rhythm's NoteValue by the given factor.
+def _shift_note_values(root, steps):
+    """Shift every Rhythm's NoteValue by `steps` positions.
 
-    factor=2 doubles durations (Eighth→Quarter), factor=0.5 halves them
-    (Quarter→Eighth). Tuplet groupings are preserved.
+    Positive steps shorten (Quarter→Eighth), negative lengthen. Zero is a no-op,
+    which is the common case when the scale is carried entirely by a tuplet.
     """
-    value_map = _DOUBLE_MAP if factor > 1 else _HALVE_MAP
-    direction = "Doubled" if factor > 1 else "Halved"
+    if steps == 0:
+        return
+
+    value_map = _HALVE_MAP if steps > 0 else _DOUBLE_MAP
+    direction = "Shortened" if steps > 0 else "Lengthened"
 
     rhythms = root.find("Rhythms").findall("Rhythm")
     for rhythm in rhythms:
         note_value_el = rhythm.find("NoteValue")
-        old = note_value_el.text
-        new = value_map.get(old)
-        if new is None:
-            raise ValueError(
-                f"Cannot {direction.lower()} rhythm '{old}' "
-                f"(rhythm id={rhythm.attrib.get('id')}): "
-                f"no {'shorter' if factor < 1 else 'longer'} duration available"
-            )
-        note_value_el.text = new
-    print(f"  {direction} {len(rhythms)} rhythm definitions")
+        for _ in range(abs(steps)):
+            old = note_value_el.text
+            new = value_map.get(old)
+            if new is None:
+                raise ValueError(
+                    f"Cannot shift rhythm '{old}' "
+                    f"(rhythm id={rhythm.attrib.get('id')}): "
+                    f"no {'shorter' if steps > 0 else 'longer'} duration available"
+                )
+            note_value_el.text = new
+    print(f"  {direction} {len(rhythms)} rhythm definitions by {abs(steps)} step(s)")
 
 
-def _scale_tempo(root, factor):
-    """Multiply all tempo automation values by the given factor."""
+def _apply_tuplet(root, num, den):
+    """Put every Rhythm under an additional num:den tuplet.
+
+    Rhythms that already carry a tuplet get the two composed, so regrouping a
+    score that already contains triplets stays correct instead of silently
+    dropping the original grouping.
+    """
+    rhythms = root.find("Rhythms").findall("Rhythm")
+    composed = 0
+    for rhythm in rhythms:
+        existing = rhythm.find("PrimaryTuplet")
+        if existing is None:
+            el = etree.SubElement(rhythm, "PrimaryTuplet")
+            el.set("num", str(num))
+            el.set("den", str(den))
+            continue
+        combined = _regroup.compose_tuplet(
+            int(existing.get("num")), int(existing.get("den")), num, den
+        )
+        if combined is None:
+            rhythm.remove(existing)
+        else:
+            existing.set("num", str(combined[0]))
+            existing.set("den", str(combined[1]))
+        composed += 1
+    note = f" ({composed} composed with an existing tuplet)" if composed else ""
+    print(f"  Applied {num}:{den} tuplet to {len(rhythms)} rhythm definitions{note}")
+
+
+def _scale_tempo(root, scale):
+    """Multiply all tempo automation values by the given scale.
+
+    The stored value is "<bpm> <unit>"; the unit is left alone because the
+    marking still references the same note value, only fewer of them per minute.
+    """
+    scale = Fraction(scale)
     for auto in root.findall("MasterTrack/Automations/Automation"):
         if auto.find("Type").text == "Tempo":
             value_el = auto.find("Value")
             parts = value_el.text.split()
             old_tempo = int(parts[0])
-            new_tempo = int(old_tempo * factor)
+            new_tempo = round(old_tempo * scale)
+            if new_tempo < 1:
+                raise ValueError(
+                    f"Tempo {old_tempo} scaled by {scale} rounds to {new_tempo}; "
+                    "the result would be unplayable"
+                )
             parts[0] = str(new_tempo)
             value_el.text = " ".join(parts)
-            print(f"  Tempo: {old_tempo} → {new_tempo}")
+            exact = float(old_tempo * scale)
+            drift = "" if exact == new_tempo else f" (exact {exact:.2f})"
+            print(f"  Tempo: {old_tempo} → {new_tempo}{drift}")
 
 
-def _merge_measure_pairs(root):
-    """Merge every two consecutive measures into one.
+def _read_source_meter(root):
+    """Return the single time signature shared by every measure.
 
-    For each pair (A, B): concatenate B's beats into A's voices,
-    then remove B and its bars/voices from the collections.
+    Mixed-meter scores are refused rather than guessed at: regrouping them means
+    deciding bar by bar how the music should be grouped, which is an editorial
+    choice this tool has no basis to make.
     """
+    times = []
+    for mb in root.find("MasterBars").findall("MasterBar"):
+        time_el = mb.find("Time")
+        if time_el is not None and time_el.text:
+            times.append(time_el.text.strip())
+    if not times:
+        raise ValueError("Score has no time signature to regroup from")
+    distinct = sorted(set(times))
+    if len(distinct) > 1:
+        raise ValueError(
+            f"Score mixes time signatures ({', '.join(distinct)}); "
+            "regrouping needs a single meter throughout"
+        )
+    return distinct[0]
+
+
+def _set_meters(root, main_text, tail_text, tail_index):
+    """Write the target time signature onto every measure.
+
+    tail_index is the index of a trailing short measure, or None.
+    """
+    master_bars = root.find("MasterBars").findall("MasterBar")
+    for i, mb in enumerate(master_bars):
+        time_el = mb.find("Time")
+        if time_el is None:
+            time_el = etree.SubElement(mb, "Time")
+        time_el.text = tail_text if (tail_index is not None and i == tail_index) else main_text
+    if tail_index is not None:
+        print(f"  Time signature: {main_text} (final measure {tail_text})")
+    else:
+        print(f"  Time signature: {main_text}")
+
+
+def _merge_measures(root, group_size):
+    """Merge every `group_size` consecutive measures into one.
+
+    Each group's beats are concatenated into its first measure, and the rest are
+    removed along with their bars and voices. A trailing group with fewer than
+    `group_size` measures is still merged; the caller gives it a shorter time
+    signature. Returns the size of that trailing group, or 0 when the measure
+    count divides evenly.
+
+    Known limitation, inherited from the original pairwise version: when a voice
+    is empty in the leading measure but present in a later one, the later voice
+    is adopted as-is, so its notes land at the start of the merged measure rather
+    than at their proper offset.
+    """
+    if group_size < 1:
+        raise ValueError(f"group_size must be at least 1, got {group_size}")
+
     master_bars_container = root.find("MasterBars")
     bars_container = root.find("Bars")
     voices_container = root.find("Voices")
 
     master_bars = master_bars_container.findall("MasterBar")
-
-    if len(master_bars) % 2 != 0:
-        raise ValueError(
-            f"Odd number of measures ({len(master_bars)}), cannot merge pairs"
-        )
+    if group_size == 1:
+        print(f"  No merging needed ({len(master_bars)} measures unchanged)")
+        return 0
 
     bars_by_id = {b.attrib["id"]: b for b in bars_container}
     voices_by_id = {v.attrib["id"]: v for v in voices_container}
@@ -102,42 +199,46 @@ def _merge_measure_pairs(root):
     to_remove_bar = []
     to_remove_voice = []
 
-    for i in range(0, len(master_bars), 2):
-        mb_a, mb_b = master_bars[i], master_bars[i + 1]
+    groups = [
+        master_bars[i:i + group_size]
+        for i in range(0, len(master_bars), group_size)
+    ]
+    leftover = len(groups[-1]) if len(groups[-1]) != group_size else 0
 
-        bar_ids_a = mb_a.find("Bars").text.strip().split()
-        bar_ids_b = mb_b.find("Bars").text.strip().split()
+    for group in groups:
+        head = group[0]
+        head_bar_ids = head.find("Bars").text.strip().split()
 
-        new_bar_ids = []
-        for ba_id, bb_id in zip(bar_ids_a, bar_ids_b):
-            bar_a, bar_b = bars_by_id[ba_id], bars_by_id[bb_id]
+        for tail_mb in group[1:]:
+            tail_bar_ids = tail_mb.find("Bars").text.strip().split()
 
-            voice_ids_a = bar_a.find("Voices").text.strip().split()
-            voice_ids_b = bar_b.find("Voices").text.strip().split()
+            for hb_id, tb_id in zip(head_bar_ids, tail_bar_ids):
+                bar_h, bar_t = bars_by_id[hb_id], bars_by_id[tb_id]
 
-            new_voice_ids = []
-            for va_id, vb_id in zip(voice_ids_a, voice_ids_b):
-                if va_id == "-1" and vb_id == "-1":
-                    new_voice_ids.append("-1")
-                elif va_id == "-1":
-                    new_voice_ids.append(vb_id)
-                elif vb_id == "-1":
-                    new_voice_ids.append(va_id)
-                else:
-                    voice_a = voices_by_id[va_id]
-                    voice_b = voices_by_id[vb_id]
-                    beats_a = voice_a.find("Beats").text.strip()
-                    beats_b = voice_b.find("Beats").text.strip()
-                    voice_a.find("Beats").text = f"{beats_a} {beats_b}"
-                    to_remove_voice.append(voice_b)
-                    new_voice_ids.append(va_id)
+                voice_ids_h = bar_h.find("Voices").text.strip().split()
+                voice_ids_t = bar_t.find("Voices").text.strip().split()
 
-            bar_a.find("Voices").text = " ".join(new_voice_ids)
-            to_remove_bar.append(bar_b)
-            new_bar_ids.append(ba_id)
+                new_voice_ids = []
+                for vh_id, vt_id in zip(voice_ids_h, voice_ids_t):
+                    if vh_id == "-1" and vt_id == "-1":
+                        new_voice_ids.append("-1")
+                    elif vh_id == "-1":
+                        new_voice_ids.append(vt_id)
+                    elif vt_id == "-1":
+                        new_voice_ids.append(vh_id)
+                    else:
+                        voice_h = voices_by_id[vh_id]
+                        voice_t = voices_by_id[vt_id]
+                        beats_h = voice_h.find("Beats").text.strip()
+                        beats_t = voice_t.find("Beats").text.strip()
+                        voice_h.find("Beats").text = f"{beats_h} {beats_t}"
+                        to_remove_voice.append(voice_t)
+                        new_voice_ids.append(vh_id)
 
-        mb_a.find("Bars").text = " ".join(new_bar_ids)
-        to_remove_mb.append(mb_b)
+                bar_h.find("Voices").text = " ".join(new_voice_ids)
+                to_remove_bar.append(bar_t)
+
+            to_remove_mb.append(tail_mb)
 
     for el in to_remove_mb:
         master_bars_container.remove(el)
@@ -147,19 +248,12 @@ def _merge_measure_pairs(root):
         voices_container.remove(el)
 
     remaining = len(master_bars_container.findall("MasterBar"))
-    print(f"  Merged {len(to_remove_mb)} measure pairs → {remaining} measures")
-
-
-def _split_measures(root):
-    """Split each measure into two equal halves.
-
-    This is the inverse of _merge_measure_pairs. Each voice's beat list is
-    divided in half; new Bar, Voice, and MasterBar elements are created for
-    the second half.
-    """
-    raise NotImplementedError(
-        "Splitting measures (doubling tempo) for GP7 is not yet implemented"
+    tail_note = f", last group had {leftover}" if leftover else ""
+    print(
+        f"  Merged {len(master_bars)} measures in groups of {group_size} "
+        f"→ {remaining} measures{tail_note}"
     )
+    return leftover
 
 
 def _expand_self_closing_tags(xml_text):
@@ -200,29 +294,65 @@ def _write_gp_archive(tree, gpif_path, tmpdir, output_path):
                 zf.write(file_path, arcname)
 
 
-def rescale(input_path, output_path, factor):
-    """Rescale a .gp file's tempo by the given factor.
+def regroup(input_path, output_path, target_meter=None, merge=2):
+    """Rewrite a .gp score with `merge` measures collapsed into one target measure.
 
-    factor < 1: slower tempo (0.5 = halve BPM, merge measure pairs, shorten note values)
-    factor > 1: faster tempo (2 = double BPM, split measures, lengthen note values)
+    target_meter defaults to the score's existing signature, which combined with
+    merge=2 is the classic halving. Everything else (note values, tuplets, tempo)
+    follows from the two meters and the merge count.
     """
     print(f"Input:  {input_path}")
     print(f"Output: {output_path}")
-    print(f"Factor: {factor}")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tree, gpif_path = _read_gp_archive(input_path, tmpdir)
         root = tree.getroot()
 
-        print("\nTransforming...")
-        _scale_rhythms(root, factor)
-        _scale_tempo(root, factor)
+        source_meter = _read_source_meter(root)
+        plan = _regroup.plan(source_meter, target_meter or source_meter, merge)
 
-        if factor < 1:
-            _merge_measure_pairs(root)
-        elif factor > 1:
-            _split_measures(root)
+        steps = plan["shift_steps"]
+        shift = "unchanged" if steps == 0 else (
+            f"{abs(steps)} step(s) {'shorter' if steps > 0 else 'longer'}"
+        )
+        tuplet = "none" if not plan["tuplet"] else "%d:%d" % plan["tuplet"]
+        print(
+            f"\nPlan: {merge} x {source_meter} → {plan['target_meter_text']}"
+            f"\n  duration scale {plan['scale']}, note values {shift}, tuplet {tuplet}"
+        )
+
+        print("\nTransforming...")
+        _shift_note_values(root, steps)
+        if plan["tuplet"]:
+            _apply_tuplet(root, *plan["tuplet"])
+        _scale_tempo(root, plan["scale"])
+
+        leftover = _merge_measures(root, merge)
+        tail_text = _regroup.tail_meter_text(plan, leftover)
+        tail_index = None
+        if tail_text is not None:
+            tail_index = len(root.find("MasterBars").findall("MasterBar")) - 1
+        _set_meters(root, plan["target_meter_text"], tail_text, tail_index)
 
         _write_gp_archive(tree, gpif_path, tmpdir, output_path)
 
     print(f"\nDone! Written to: {output_path}")
+
+
+def rescale(input_path, output_path, factor):
+    """Halve a .gp file's tempo, keeping its time signature.
+
+    Kept as the entry point for --halve. In regrouping terms this is two measures
+    into one at the same meter, which works out to a scale of 1/2: note values one
+    step shorter and no tuplet.
+    """
+    if factor > 1:
+        raise NotImplementedError(
+            "Doubling tempo needs measure splitting, which is not implemented"
+        )
+    if factor != 0.5:
+        raise ValueError(
+            f"rescale only supports a factor of 0.5; use regroup() for arbitrary "
+            f"meters (got {factor})"
+        )
+    regroup(input_path, output_path, target_meter=None, merge=2)

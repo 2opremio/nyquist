@@ -7,7 +7,9 @@ import sys
 from nyquist import gp7
 
 # Map of supported file extensions to their handler modules.
-# Each handler must expose: rescale(input_path, output_path, factor)
+# Each handler must expose:
+#   rescale(input_path, output_path, factor)
+#   regroup(input_path, output_path, target_meter, merge)
 FORMAT_HANDLERS = {
     ".gp": gp7,
 }
@@ -38,6 +40,23 @@ def main():
         dest="factor",
         help="Double the tempo (e.g. 80 → 160 BPM). Splits each measure into two.",
     )
+    mode.add_argument(
+        "--time",
+        metavar="SIG",
+        help=(
+            "Target time signature, e.g. 4/4. Merges --merge measures into one "
+            "and scales note durations to fit, adding tuplets when the ratio is "
+            "not a power of two (2 x 6/8 into 4/4 becomes triplets)."
+        ),
+    )
+
+    parser.add_argument(
+        "--merge",
+        type=int,
+        default=2,
+        metavar="N",
+        help="Measures to merge into one target measure (default 2). Requires --time.",
+    )
 
     parser.add_argument(
         "input",
@@ -49,6 +68,11 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.time is None and args.merge != 2:
+        parser.error("--merge only applies to --time")
+    if args.merge < 1:
+        parser.error(f"--merge must be at least 1, got {args.merge}")
 
     # Collect input files
     if os.path.isfile(args.input):
@@ -87,4 +111,7 @@ def main():
             )
             sys.exit(1)
 
-        handler.rescale(input_path, output_path, args.factor)
+        if args.time is not None:
+            handler.regroup(input_path, output_path, args.time, args.merge)
+        else:
+            handler.rescale(input_path, output_path, args.factor)
